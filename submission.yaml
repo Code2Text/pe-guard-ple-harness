@@ -1,0 +1,24 @@
+name: pe-guard
+model_api: google-cloud/gemini-helium
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  PE_PHASE_EFFORT: "adaptive"
+  PE_MCP_EAGER_LIMIT: "16"
+  PE_ENABLE_ENG_TOOLS: "1"
+  PE_ENABLE_PREFLIGHT: "1"
+  PE_ENABLE_VERIFIER: "1"
+  PE_ENABLE_PLANNER: "1"
+  PE_ENABLE_RECON: "1"
+  PE_MAX_FIX_ROUNDS: "2"
+  PE_COMPACT_TRIGGER_CHARS: "450000"
+  PE_RESULT_CHARS: "24000"
+  PE_WRAP_UP_SEC: "240"
+  PE_MAX_OUTPUT_TOKENS: "32000"
+  PE_STREAMING: "1"
+  PE_PREFLIGHT_SHORTCIRCUIT: "1"
+  PE_PLANNER_MAX_TURNS: "8"
+  PE_VERIFIER_MAX_TURNS: "10"
+  PE_DEDUP_READS: "1"

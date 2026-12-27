@@ -1,0 +1,9 @@
+# Check out text files with LF line endings everywhere (including Windows with
+# core.autocrlf), since bash and kit check reject CRLF line endings.
+* text=auto eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.txt text eol=lf
+*.md text eol=lf

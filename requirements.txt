@@ -1,0 +1,11 @@
+websockets==17.4
+openai==3.76.1
+httpx==0.29.0
+pyyaml==6.0.5
+pint==0.26.2
+sympy==1.14.0
+scipy==1.18.1
+numpy==2.5.5
+ezdxf==1.4.5
+pypdf==7.4.2
+openpyxl==3.1.5
