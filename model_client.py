@@ -183,7 +183,13 @@ def resolve_effort(model_name: str, phase: str, mode: str = "adaptive") -> str |
   if norm_phase in ("worker", "fix"):
     return highest
   if norm_phase == "verifier_clean":
-    return "medium" if (family == "gemini-helium" or (family != "claude" and "medium" in valid)) else ("high" if "high" in valid else highest)
+    if family == "gemini-helium":
+      return "low"
+    if family != "claude" and "low" in valid:
+      return "low"
+    if family != "claude" and "medium" in valid:
+      return "medium"
+    return "high" if "high" in valid else highest
   if norm_phase == "verifier":
     return "high" if "high" in valid else highest
   if norm_phase == "planner":

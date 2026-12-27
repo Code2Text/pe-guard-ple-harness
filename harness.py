@@ -950,6 +950,11 @@ async def solve(session: taskbridge.Session) -> str:
 
     write_tools = _assemble_tools(cfg, mcp, read_only=False)
     ro_tools = _assemble_tools(cfg, mcp, read_only=True)
+    # Role-scope Phase 1 Planner: exclude solver/audit schemas not needed for intake.
+    planner_tools = [
+        t for t in ro_tools
+        if (t.get("function") or {}).get("name") not in ("eng_solve", "audit_deliverables")
+    ]
 
     # Phase 1: PE Intake & Constraint Register (skipped on trivial or disabled).
     plan_text = ""
@@ -977,7 +982,7 @@ async def solve(session: taskbridge.Session) -> str:
           gsession,
           client,
           planner_messages,
-          ro_tools,
+          planner_tools,
           cfg,
           mcp,
           phase="planner",
@@ -1103,7 +1108,7 @@ async def solve(session: taskbridge.Session) -> str:
           ]
           verifier_phase = (
               "verifier_clean"
-              if (preflight_report is not None and not preflight_failed)
+              if (preflight_report is not None and not preflight_failed and not ledger.warnings)
               else "verifier"
           )
           verdict = await _run_agent_loop(
