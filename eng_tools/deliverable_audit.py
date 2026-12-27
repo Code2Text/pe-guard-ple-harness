@@ -18,6 +18,7 @@ import json
 import math
 import pathlib
 import posixpath
+import re
 from typing import Any
 import zipfile
 
@@ -47,6 +48,201 @@ def _scan_non_finite(obj: Any, prefix: str = "$", hits: list[str] | None = None,
         for idx, v in enumerate(obj):
             _scan_non_finite(v, f"{prefix}[{idx}]", hits, limit)
     return hits
+
+
+_XLSX_QUOTED_STR_RE = re.compile(r'"(?:[^"]|"")*"')
+_XLSX_REF_RE = re.compile(
+    r"(?:(?P<ext>\[[^\]]+\]))?"
+    r"(?:(?:'(?P<qsheet>(?:[^']|'')+)'|(?P<usheet>[A-Za-z0-9_]+))!)?"
+    r"\$?(?P<c1>[A-Za-z]{1,3})\$?(?P<r1>\d+)"
+    r"(?::\$?(?P<c2>[A-Za-z]{1,3})\$?(?P<r2>\d+))?"
+)
+_XLSX_SUM_RANGE_RE = re.compile(
+    r"(?i)\bSUM\s*\(\s*"
+    r"(?:(?:'(?P<qsheet>(?:[^']|'')+)'|(?P<usheet>[A-Za-z0-9_]+))!)?"
+    r"\$?(?P<c1>[A-Za-z]{1,3})\$?(?P<r1>\d+)\s*:\s*\$?(?P<c2>[A-Za-z]{1,3})\$?(?P<r2>\d+)\s*\)"
+)
+
+
+def _col_to_index(col: str) -> int:
+    idx = 0
+    for ch in col.upper():
+        idx = idx * 26 + (ord(ch) - 64)
+    return idx
+
+
+def _parse_formula_refs(formula: str, default_sheet_low: str) -> list[tuple[str, int, int, int, int]]:
+    """Extract (sheet_low, c1, r1, c2, r2) boxes from an Excel formula with zero false positives."""
+    cleaned = _XLSX_QUOTED_STR_RE.sub("", formula)
+    refs: list[tuple[str, int, int, int, int]] = []
+    for m in _XLSX_REF_RE.finditer(cleaned):
+        if m.group("ext"):
+            continue
+        start, end = m.span()
+        # Reject identifiers like CO2, obj.A1, LOG10(, or A1B.
+        if start > 0 and (cleaned[start - 1].isalnum() or cleaned[start - 1] in ("_", ".")):
+            continue
+        if end < len(cleaned) and (cleaned[end].isalnum() or cleaned[end] == "_"):
+            continue
+        tail = cleaned[end:]
+        if tail.lstrip().startswith("("):
+            continue
+        c1 = _col_to_index(m.group("c1"))
+        r1 = int(m.group("r1"))
+        c2 = _col_to_index(m.group("c2")) if m.group("c2") else c1
+        r2 = int(m.group("r2")) if m.group("r2") else r1
+        if not (1 <= c1 <= 16384 and 1 <= c2 <= 16384 and 1 <= r1 <= 1048576 and 1 <= r2 <= 1048576):
+            continue
+        if c1 > c2:
+            c1, c2 = c2, c1
+        if r1 > r2:
+            r1, r2 = r2, r1
+        raw_sheet = m.group("qsheet").replace("''", "'") if m.group("qsheet") else m.group("usheet")
+        s_low = raw_sheet.lower() if raw_sheet else default_sheet_low
+        refs.append((s_low, c1, r1, c2, r2))
+    return refs
+
+
+def _audit_xlsx_bytes(data: bytes, path: str, info: dict[str, Any], hard: list[str], warn: list[str]) -> None:
+    """Single-pass read-only XLSX audit: errors, missing cached values, cycles, off-by-one SUM."""
+    import openpyxl
+
+    wb_v = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+    wb_f = openpyxl.load_workbook(io.BytesIO(data), data_only=False, read_only=True)
+    try:
+        errs: list[str] = []
+        missing_cached = 0
+        missing_samples: list[str] = []
+        formula_cells: dict[tuple[str, int, int], tuple[str, str]] = {}
+        formulas_by_sheet: dict[str, list[tuple[int, int]]] = {}
+        plain_numeric: dict[tuple[str, int, int], float] = {}
+        sheet_names_low = {s.lower(): s for s in wb_v.sheetnames}
+
+        for sname in wb_v.sheetnames:
+            s_low = sname.lower()
+            ws_v = wb_v[sname]
+            ws_f = wb_f[sname]
+            for r_idx, (rv, rf) in enumerate(zip(ws_v.iter_rows(values_only=True), ws_f.iter_rows(values_only=True)), start=1):
+                if r_idx > 5000:
+                    break
+                for c_idx, (cv, cf) in enumerate(zip(rv, rf), start=1):
+                    if c_idx > 200:
+                        break
+                    is_formula = isinstance(cf, str) and cf.startswith("=")
+                    if isinstance(cv, str) and cv.strip() in EXCEL_ERRORS:
+                        col = openpyxl.utils.get_column_letter(c_idx)
+                        errs.append(f"{sname}!{col}{r_idx}={cv.strip()}")
+                    elif is_formula and cv is None:
+                        missing_cached += 1
+                        if len(missing_samples) < 10:
+                            col = openpyxl.utils.get_column_letter(c_idx)
+                            missing_samples.append(f"{sname}!{col}{r_idx} ({cf[:40]})")
+                    if isinstance(cv, float) and not math.isfinite(cv):
+                        col = openpyxl.utils.get_column_letter(c_idx)
+                        errs.append(f"{sname}!{col}{r_idx}={cv}")
+
+                    if is_formula:
+                        if len(formula_cells) < 2000:
+                            col = openpyxl.utils.get_column_letter(c_idx)
+                            formula_cells[(s_low, c_idx, r_idx)] = (f"{sname}!{col}{r_idx}", cf)
+                            formulas_by_sheet.setdefault(s_low, []).append((c_idx, r_idx))
+                    elif isinstance(cv, (int, float)) and not isinstance(cv, bool) and math.isfinite(float(cv)):
+                        plain_numeric[(s_low, c_idx, r_idx)] = float(cv)
+
+        info["sheet_count"] = len(wb_v.sheetnames)
+        info["missing_cached_formulas"] = missing_cached
+        if errs:
+            hard.append(f"{path}: Excel formula/numeric error(s): {errs[:15]}")
+        if missing_cached:
+            sample_txt = f" e.g. {', '.join(missing_samples)}" if missing_samples else ""
+            warn.append(
+                f"{path}: {missing_cached} formula cell(s) lack cached values (recalculate with LibreOffice if grader reads data_only=True).{sample_txt}"
+            )
+
+        # Build O(num_formulas) dependency graph for direct + multi-hop cycle detection.
+        deps: dict[tuple[str, int, int], list[tuple[str, int, int]]] = {}
+        direct_cycles: list[str] = []
+        for node, (disp, formula) in formula_cells.items():
+            s_low, cur_c, cur_r = node
+            node_deps: list[tuple[str, int, int]] = []
+            seen_dep: set[tuple[str, int, int]] = set()
+            for t_sheet, c1, r1, c2, r2 in _parse_formula_refs(formula, s_low):
+                if t_sheet == s_low and c1 <= cur_c <= c2 and r1 <= cur_r <= r2:
+                    direct_cycles.append(f"{disp} ({formula[:50]})")
+                    continue
+                for fc, fr in formulas_by_sheet.get(t_sheet, ()):
+                    if c1 <= fc <= c2 and r1 <= fr <= r2:
+                        tnode = (t_sheet, fc, fr)
+                        if tnode not in seen_dep:
+                            seen_dep.add(tnode)
+                            node_deps.append(tnode)
+            deps[node] = node_deps
+
+        # Iterative DFS to catch 2-hop / multi-hop circular references cleanly.
+        state: dict[tuple[str, int, int], int] = {}
+        cycle_hits: list[str] = list(direct_cycles)
+        cycle_seen: set[str] = set()
+        for start in formula_cells:
+            if len(cycle_hits) >= 10:
+                break
+            if state.get(start, 0) != 0:
+                continue
+            stack: list[tuple[tuple[str, int, int], int]] = [(start, 0)]
+            path_nodes: list[tuple[str, int, int]] = [start]
+            state[start] = 1
+            while stack:
+                cur, idx = stack[-1]
+                cur_deps = deps.get(cur, [])
+                if idx < len(cur_deps):
+                    stack[-1] = (cur, idx + 1)
+                    nxt = cur_deps[idx]
+                    st = state.get(nxt, 0)
+                    if st == 1:
+                        pos = path_nodes.index(nxt)
+                        cyc = " -> ".join(formula_cells[n][0] for n in path_nodes[pos:] + [nxt])
+                        if cyc not in cycle_seen:
+                            cycle_seen.add(cyc)
+                            cycle_hits.append(cyc)
+                    elif st == 0 and len(stack) < 200:
+                        state[nxt] = 1
+                        path_nodes.append(nxt)
+                        stack.append((nxt, 0))
+                else:
+                    state[cur] = 2
+                    stack.pop()
+                    path_nodes.pop()
+
+        if cycle_hits:
+            hard.append(f"{path}: Excel circular reference(s) detected: {cycle_hits[:10]}")
+
+        # Vertical contiguous SUM(ColR1:ColR2) off-by-one adjacent plain-numeric row warning.
+        sum_warns: list[str] = []
+        for (s_low, cur_c, cur_r), (disp, formula) in formula_cells.items():
+            if len(sum_warns) >= 10:
+                break
+            cleaned_f = _XLSX_QUOTED_STR_RE.sub("", formula)
+            for m in _XLSX_SUM_RANGE_RE.finditer(cleaned_f):
+                c1 = _col_to_index(m.group("c1"))
+                c2 = _col_to_index(m.group("c2"))
+                r1 = int(m.group("r1"))
+                r2 = int(m.group("r2"))
+                if c1 != c2 or r2 <= r1:
+                    continue
+                raw_sh = m.group("qsheet").replace("''", "'") if m.group("qsheet") else m.group("usheet")
+                t_sheet = raw_sh.lower() if raw_sh else s_low
+                if t_sheet not in sheet_names_low:
+                    continue
+                adj = (t_sheet, c1, r2 + 1)
+                if adj == (s_low, cur_c, cur_r) or adj in formula_cells:
+                    continue
+                if (t_sheet, c1, r2) in plain_numeric and adj in plain_numeric:
+                    col_l = openpyxl.utils.get_column_letter(c1)
+                    sum_warns.append(f"{disp} sums {col_l}{r1}:{col_l}{r2} but adjacent {col_l}{r2 + 1}={plain_numeric[adj]} is numeric")
+        if sum_warns:
+            warn.append(f"{path}: possible SUM() off-by-one range omission(s): {sum_warns[:10]}")
+    finally:
+        wb_v.close()
+        wb_f.close()
 
 
 def _audit_bytes(
@@ -199,38 +395,7 @@ def _audit_bytes(
                     warn.append(f"{path}: inconsistent column count at row(s): {ragged_rows}")
 
         elif ext in (".xlsx", ".xlsm"):
-            import openpyxl
-
-            wb_v = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=True)
-            wb_f = openpyxl.load_workbook(io.BytesIO(data), data_only=False, read_only=True)
-            try:
-                errs: list[str] = []
-                missing_cached = 0
-                for sname in wb_v.sheetnames:
-                    ws_v = wb_v[sname]
-                    ws_f = wb_f[sname]
-                    for r_idx, (rv, rf) in enumerate(zip(ws_v.iter_rows(values_only=True), ws_f.iter_rows(values_only=True)), start=1):
-                        if r_idx > 5000:
-                            break
-                        for c_idx, (cv, cf) in enumerate(zip(rv, rf), start=1):
-                            if c_idx > 200:
-                                break
-                            if isinstance(cv, str) and cv.strip() in EXCEL_ERRORS:
-                                col = openpyxl.utils.get_column_letter(c_idx)
-                                errs.append(f"{sname}!{col}{r_idx}={cv.strip()}")
-                            elif isinstance(cf, str) and cf.startswith("=") and cv is None:
-                                missing_cached += 1
-                            if isinstance(cv, float) and not math.isfinite(cv):
-                                col = openpyxl.utils.get_column_letter(c_idx)
-                                errs.append(f"{sname}!{col}{r_idx}={cv}")
-                info["sheet_count"] = len(wb_v.sheetnames)
-                if errs:
-                    hard.append(f"{path}: Excel formula/numeric error(s): {errs[:15]}")
-                if missing_cached:
-                    warn.append(f"{path}: {missing_cached} formula cell(s) lack cached values (recalculate with LibreOffice if grader reads data_only=True).")
-            finally:
-                wb_v.close()
-                wb_f.close()
+            _audit_xlsx_bytes(data, path, info, hard, warn)
 
         elif ext == ".pdf":
             import pypdf

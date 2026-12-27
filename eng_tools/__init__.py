@@ -107,12 +107,12 @@ _TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "cad_inspect",
-            "description": "Bounded extractor: dxf, pdf (hits/index), xlsx, csv/json/yaml, ifc (ifc_clash), zip.",
+            "description": "Bounded extractor: dxf (dxf_takeoff), pdf (hits/index), xlsx, csv/json/yaml, ifc (ifc_clash), zip.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["summary", "ifc_clash"]},
+                    "mode": {"type": "string", "enum": ["summary", "ifc_clash", "dxf_takeoff"]},
                     "min_clearance_m": {"type": "number"},
                     "query": {"type": "string"},
                     "page_range": {"type": "string"},

@@ -287,6 +287,215 @@ def _parse_page_range(page_range: str | None, total_pages: int, start_page: int 
     return 1, min(total_pages, 5)
 
 
+_DXF_INSUNITS_SCALE: dict[int, tuple[float, str]] = {
+    0: (1.0, "unitless"),
+    1: (0.0254, "in"),
+    2: (0.3048, "ft"),
+    4: (0.001, "mm"),
+    5: (0.01, "cm"),
+    6: (1.0, "m"),
+}
+
+
+def _dxf_seg_length_2d(p0: tuple[float, float], p1: tuple[float, float], bulge: float) -> float:
+    """Exact 2D segment length including DXF bulge arc length when |bulge| > 1e-9."""
+    dx = p1[0] - p0[0]
+    dy = p1[1] - p0[1]
+    d = math.hypot(dx, dy)
+    if d == 0.0 or not math.isfinite(d):
+        return 0.0
+    b = abs(bulge) if math.isfinite(bulge) else 0.0
+    if b <= 1e-9:
+        return d
+    return d * math.atan(b) * (1.0 + b * b) / b
+
+
+def _shoelace_area_2d(pts: list[tuple[float, float]]) -> float:
+    """2D polygon area using the Shoelace formula."""
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    acc = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        acc += x0 * y1 - x1 * y0
+    return 0.5 * abs(acc)
+
+
+def inspect_dxf_takeoff_bytes(
+    data: bytes,
+    query: str | None = None,
+    max_entities: int = 50_000,
+) -> dict[str, Any]:
+    """Layer-grouped DXF QTO takeoff: lengths, closed areas, block counts, $INSUNITS scaling."""
+    import ezdxf
+
+    tmp_path: pathlib.Path | None = None
+    warnings: list[str] = []
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".dxf", delete=False) as tf:
+            tf.write(data)
+            tmp_path = pathlib.Path(tf.name)
+        try:
+            doc = ezdxf.readfile(str(tmp_path))
+        except Exception as exc:
+            from ezdxf import recover
+
+            doc, auditor = recover.readfile(str(tmp_path))
+            warnings.append(f"Loaded via ezdxf.recover ({exc}); {len(auditor.errors)} errors, {len(auditor.fixes)} fixes.")
+
+        raw_units = doc.header.get("$INSUNITS", 0)
+        try:
+            insunits = int(raw_units)
+        except Exception:
+            insunits = 0
+        if insunits in _DXF_INSUNITS_SCALE:
+            scale, unit_label = _DXF_INSUNITS_SCALE[insunits]
+            if insunits == 0:
+                warnings.append("$INSUNITS=0 (unitless); raw drawing units assumed 1:1 with meters.")
+        else:
+            scale, unit_label = 1.0, f"code_{insunits}"
+            warnings.append(f"Unsupported $INSUNITS={insunits}; raw drawing units assumed 1:1 with meters.")
+
+        q_low = query.lower() if query else None
+        per_layer_len: dict[str, float] = {}
+        per_layer_area: dict[str, float] = {}
+        per_layer_ent_counts: Counter[str] = Counter()
+        per_layer_blocks: dict[str, Counter[str]] = {}
+        global_blocks: Counter[str] = Counter()
+        entity_total = 0
+        truncated_entities = False
+        scale2 = scale * scale
+
+        for ent in doc.modelspace():
+            if entity_total >= max_entities:
+                truncated_entities = True
+                break
+            entity_total += 1
+            etype = ent.dxftype()
+            layer = str(getattr(ent.dxf, "layer", "0"))
+            layer_match = (q_low is None) or (q_low in layer.lower())
+
+            if etype == "INSERT":
+                bname = str(getattr(ent.dxf, "name", ""))
+                if layer_match or (q_low is not None and q_low in bname.lower()):
+                    global_blocks[bname] += 1
+                    per_layer_blocks.setdefault(layer, Counter())[bname] += 1
+                    per_layer_ent_counts[layer] += 1
+                continue
+
+            if not layer_match:
+                continue
+
+            length_raw = 0.0
+            area_raw = 0.0
+            try:
+                if etype == "LINE":
+                    s = ent.dxf.start
+                    e = ent.dxf.end
+                    length_raw = math.sqrt((float(e.x) - float(s.x)) ** 2 + (float(e.y) - float(s.y)) ** 2 + (float(e.z) - float(s.z)) ** 2)
+                elif etype == "LWPOLYLINE":
+                    pts_xyb = [(float(p[0]), float(p[1]), float(p[2])) for p in ent.get_points("xyb")]
+                    n = len(pts_xyb)
+                    is_closed = bool(ent.closed)
+                    for i in range(n - 1):
+                        length_raw += _dxf_seg_length_2d((pts_xyb[i][0], pts_xyb[i][1]), (pts_xyb[i + 1][0], pts_xyb[i + 1][1]), pts_xyb[i][2])
+                    if is_closed and n >= 2:
+                        length_raw += _dxf_seg_length_2d((pts_xyb[-1][0], pts_xyb[-1][1]), (pts_xyb[0][0], pts_xyb[0][1]), pts_xyb[-1][2])
+                    if is_closed and n >= 3:
+                        area_raw = _shoelace_area_2d([(p[0], p[1]) for p in pts_xyb])
+                elif etype == "POLYLINE":
+                    if getattr(ent, "is_poly_face_mesh", False) or getattr(ent, "is_polygon_mesh", False):
+                        continue
+                    verts = list(ent.vertices)
+                    pts3 = [
+                        (
+                            float(v.dxf.location.x),
+                            float(v.dxf.location.y),
+                            float(v.dxf.location.z),
+                            float(getattr(v.dxf, "bulge", 0.0) or 0.0),
+                        )
+                        for v in verts
+                    ]
+                    n = len(pts3)
+                    is_closed = bool(getattr(ent, "is_closed", False))
+                    seg_count = n if (is_closed and n >= 2) else max(0, n - 1)
+                    for i in range(seg_count):
+                        a = pts3[i]
+                        b = pts3[(i + 1) % n]
+                        dz = b[2] - a[2]
+                        if abs(a[3]) > 1e-9:
+                            length_raw += math.hypot(_dxf_seg_length_2d((a[0], a[1]), (b[0], b[1]), a[3]), dz)
+                        else:
+                            length_raw += math.sqrt((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2 + dz * dz)
+                    if is_closed and n >= 3:
+                        area_raw = _shoelace_area_2d([(p[0], p[1]) for p in pts3])
+                elif etype == "ARC":
+                    r = float(ent.dxf.radius)
+                    if math.isfinite(r) and r > 0.0:
+                        dtheta = (float(ent.dxf.end_angle) - float(ent.dxf.start_angle)) % 360.0
+                        length_raw = r * math.radians(dtheta)
+                elif etype == "CIRCLE":
+                    r = float(ent.dxf.radius)
+                    if math.isfinite(r) and r > 0.0:
+                        length_raw = 2.0 * math.pi * r
+                        area_raw = math.pi * r * r
+            except Exception:
+                continue
+
+            if length_raw > 0.0 or area_raw > 0.0 or etype in ("LINE", "LWPOLYLINE", "POLYLINE", "ARC", "CIRCLE"):
+                per_layer_ent_counts[layer] += 1
+                if math.isfinite(length_raw) and length_raw > 0.0:
+                    per_layer_len[layer] = per_layer_len.get(layer, 0.0) + length_raw
+                if math.isfinite(area_raw) and area_raw > 0.0:
+                    per_layer_area[layer] = per_layer_area.get(layer, 0.0) + area_raw
+
+        all_layers = sorted(
+            set(per_layer_ent_counts.keys()) | set(per_layer_len.keys()) | set(per_layer_area.keys()) | set(per_layer_blocks.keys()),
+            key=lambda l: (-(per_layer_len.get(l, 0.0)), -(sum(per_layer_blocks.get(l, {}).values())), l),
+        )
+        layers_out: dict[str, dict[str, Any]] = {}
+        for lyr in all_layers[:40]:
+            lr = per_layer_len.get(lyr, 0.0)
+            ar = per_layer_area.get(lyr, 0.0)
+            entry: dict[str, Any] = {
+                "entities": per_layer_ent_counts[lyr],
+                "length_raw": round(lr, 4),
+                "length_m": round(lr * scale, 4),
+                "area_raw": round(ar, 4),
+                "area_m2": round(ar * scale2, 4),
+            }
+            if lyr in per_layer_blocks:
+                entry["blocks"] = dict(per_layer_blocks[lyr].most_common(20))
+            layers_out[lyr] = entry
+
+        tot_len_raw = sum(per_layer_len.values())
+        tot_area_raw = sum(per_layer_area.values())
+        return {
+            "ok": True,
+            "format": "dxf",
+            "mode": "dxf_takeoff",
+            "dxf_version": doc.dxfversion,
+            "insunits_code": insunits,
+            "unit_label": unit_label,
+            "length_scale_to_m": scale,
+            "entity_total": entity_total,
+            "truncated_entities": truncated_entities,
+            "total_length_raw": round(tot_len_raw, 4),
+            "total_length_m": round(tot_len_raw * scale, 4),
+            "total_area_raw": round(tot_area_raw, 4),
+            "total_area_m2": round(tot_area_raw * scale2, 4),
+            "total_block_inserts": sum(global_blocks.values()),
+            "blocks": dict(global_blocks.most_common(40)),
+            "layers": layers_out,
+            "warnings": warnings,
+        }
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def inspect_dxf_bytes(data: bytes, query: str | None = None, max_texts: int = 40) -> dict[str, Any]:
     """Extract structured summary from DXF bytes using ezdxf."""
     import ezdxf
@@ -1240,7 +1449,14 @@ def inspect_ifc_bytes(data: bytes, query: str | None = None) -> dict[str, Any]:
     }
 
 
-def inspect_zip_bytes(data: bytes, member: str | None = None, query: str | None = None) -> dict[str, Any]:
+def inspect_zip_bytes(
+    data: bytes,
+    member: str | None = None,
+    query: str | None = None,
+    *,
+    mode: str = "summary",
+    min_clearance_m: float = 0.0,
+) -> dict[str, Any]:
     """Inspect ZIP archive listing, CRC integrity, and optionally one nested member."""
     with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
         infos = zf.infolist()
@@ -1270,7 +1486,13 @@ def inspect_zip_bytes(data: bytes, member: str | None = None, query: str | None 
                     out["member_inspection"] = {"ok": False, "error": f"Member exceeds 10 MB ({m_info.file_size} bytes)."}
                 else:
                     m_data = zf.read(member)
-                    out["member_inspection"] = inspect_bytes_by_ext(m_data, member, query=query)
+                    out["member_inspection"] = inspect_bytes_by_ext(
+                        m_data,
+                        member,
+                        mode=mode,
+                        min_clearance_m=min_clearance_m,
+                        query=query,
+                    )
         return out
 
 
@@ -1314,6 +1536,8 @@ def inspect_bytes_by_ext(
     """Dispatch raw bytes to the format-specific bounded extractor."""
     ext = posixpath.splitext(filename.replace("\\", "/"))[1].lower()
     if ext == ".dxf":
+        if str(mode).strip().lower() == "dxf_takeoff":
+            return inspect_dxf_takeoff_bytes(data, query=query)
         return inspect_dxf_bytes(data, query=query)
     if ext == ".pdf":
         return inspect_pdf_bytes(
@@ -1340,7 +1564,7 @@ def inspect_bytes_by_ext(
             return inspect_ifc_clash_bytes(data, min_clearance_m=min_clearance_m, query=query)
         return inspect_ifc_bytes(data, query=query)
     if ext == ".zip":
-        return inspect_zip_bytes(data, member=member, query=query)
+        return inspect_zip_bytes(data, member=member, query=query, mode=mode, min_clearance_m=min_clearance_m)
     return inspect_text_bytes(data, query=query)
 
 

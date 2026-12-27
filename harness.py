@@ -40,6 +40,7 @@ import re
 import shlex
 import shutil
 import tempfile
+import time
 from typing import Any
 
 import context_mgr
@@ -121,6 +122,7 @@ class HarnessConfig:
   planner_max_turns: int = 8
   verifier_max_turns: int = 10
   dedup_reads: bool = True
+  repeat_error_limit: int = 3
 
   @classmethod
   def from_env(cls) -> HarnessConfig:
@@ -141,6 +143,7 @@ class HarnessConfig:
         planner_max_turns=_env_int("PE_PLANNER_MAX_TURNS", 8, low=1),
         verifier_max_turns=_env_int("PE_VERIFIER_MAX_TURNS", 10, low=1),
         dedup_reads=_env_bool("PE_DEDUP_READS", True),
+        repeat_error_limit=_env_int("PE_REPEAT_ERROR_LIMIT", 3, low=0),
     )
 
 
@@ -159,6 +162,10 @@ class GuardedSession:
     self.written_paths: list[str] = []
     self._written_set: set[str] = set()
     self._invalidate_hooks: list[Any] = []
+    self.usage_calls: int = 0
+    self.usage_in: int = 0
+    self.usage_out: int = 0
+    self.usage_cache: int = 0
 
   def add_invalidate_hook(self, fn: Any) -> None:
     self._invalidate_hooks.append(fn)
@@ -237,6 +244,19 @@ class GuardedSession:
       return await self._raw.http(
           url, method=method, headers=headers, body=body, timeout_sec=timeout_sec
       )
+
+  async def usage(
+      self,
+      model: str,
+      input_tokens: int = 0,
+      output_tokens: int = 0,
+      cache_read_tokens: int = 0,
+  ) -> None:
+    self.usage_calls += 1
+    self.usage_in += max(0, int(input_tokens or 0))
+    self.usage_out += max(0, int(output_tokens or 0))
+    self.usage_cache += max(0, int(cache_read_tokens or 0))
+    await self._raw.usage(model, input_tokens, output_tokens, cache_read_tokens)
 
   async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
     async with self._sem:
@@ -574,10 +594,14 @@ def _extract_candidate_paths(
   sources: tuple[str, ...] = (summary or "",) if (candidates or summary) else (instruction or "",)
   for text in sources:
     for match in _ABS_PATH_RE.findall(text):
-      # Ignore system/temp paths.
-      if match.startswith(("/tmp/", "/usr/", "/bin/", "/etc/", "/opt/", "/proc/", "/sys/", "/dev/")):
+      # Strip trailing prose punctuation (prevents Windows ext='.' skip and Linux FileNotFoundError).
+      cleaned = match.rstrip(".,;:!?)\"'`")
+      if cleaned.count("/") < 2:
         continue
-      norm = posixpath.normpath(match)
+      # Ignore system/temp paths.
+      if cleaned.startswith(("/tmp/", "/usr/", "/bin/", "/etc/", "/opt/", "/proc/", "/sys/", "/dev/")):
+        continue
+      norm = posixpath.normpath(cleaned)
       if norm not in seen:
         seen.add(norm)
         candidates.append(norm)
@@ -635,7 +659,11 @@ def parse_constraint_register(plan_text: str) -> dict[str, Any]:
     return result
   matches = _FENCED_JSON_RE.findall(plan_text)
   if not matches:
-    return result
+    stripped = plan_text.strip()
+    if stripped.startswith("{"):
+      matches = [stripped]
+    else:
+      return result
   parsed: Any = None
   for raw_block in reversed(matches):
     try:
@@ -715,6 +743,52 @@ class SessionLedger:
   fix_rounds_run: int = 0
   short_circuits: int = 0
   dedup_hits: int = 0
+  loop_breaks: int = 0
+  best_hard_failure_count: int | None = None
+  regressions_detected: int = 0
+
+
+_NONZERO_EXIT_RE = re.compile(r"^exit code\s+(-?[1-9]\d*|\d+\s*\(TIMED OUT\))", re.I)
+
+
+def _tool_error_signature(fn_name: str, norm_args_str: str, content: str) -> str | None:
+  """Returns a bounded error signature for failing tool calls, else ``None``."""
+  if not isinstance(content, str):
+    return None
+  stripped = content.lstrip()
+  is_err = False
+  if fn_name == "bash" and _NONZERO_EXIT_RE.match(stripped):
+    is_err = True
+  elif stripped.startswith("error:"):
+    is_err = True
+  elif stripped.startswith("{") and '"ok": false' in stripped[:120].lower():
+    is_err = True
+  elif stripped.startswith("{") and '"ok":false' in stripped[:120].lower():
+    is_err = True
+  if not is_err:
+    return None
+  err_head = " ".join(stripped.splitlines()[:3])[:160]
+  return f"{fn_name}|{norm_args_str[:160]}|{err_head}"
+
+
+async def _emit_heartbeat(
+    gsession: GuardedSession,
+    ledger: SessionLedger,
+    phase: str,
+    started_at: float,
+) -> None:
+  """Emits a concise phase/cost telemetry line without raising."""
+  elapsed = max(0.0, time.monotonic() - started_at)
+  line = (
+      f"[heartbeat phase={phase} calls={gsession.usage_calls} "
+      f"in={gsession.usage_in} out={gsession.usage_out} cache={gsession.usage_cache} "
+      f"dedup={ledger.dedup_hits} loop_breaks={ledger.loop_breaks} "
+      f"short_circuits={ledger.short_circuits} elapsed={elapsed:.1f}s]"
+  )
+  try:
+    await gsession.log(line)
+  except Exception:  # pylint: disable=broad-exception-caught
+    pass
 
 
 def _format_ledger_footer(ledger: SessionLedger, written_paths: list[str]) -> str:
@@ -768,10 +842,13 @@ async def _run_agent_loop(
     is_final: bool = False,
     max_turns: int | None = None,
     read_dedup: context_mgr.ReadDedupTracker | None = None,
+    ledger: SessionLedger | None = None,
 ) -> str:
   """Runs one tool-calling loop until final text answer, turn cap, or wrap-up."""
   nudges = 0
   turns = 0
+  last_err_sig: str | None = None
+  err_streak = 0
   accumulated = ""
   wrap_up_msg = {"role": "user", "content": prompts.WRAP_UP_PROMPT}
 
@@ -887,6 +964,33 @@ async def _run_agent_loop(
       ):
         read_dedup.record(fn_name, parsed_or_err, content, msg_index, norm_path=norm_read_path)
 
+      # Consecutive repeat-error loop breaker (Guardrail #3; never mutates messages[:-1]).
+      if cfg.repeat_error_limit > 0:
+        norm_args_str = str(fn.get("arguments") or "")
+        sig = _tool_error_signature(fn_name, norm_args_str, content)
+        if sig is None:
+          last_err_sig = None
+          err_streak = 0
+        else:
+          if sig == last_err_sig:
+            err_streak += 1
+          else:
+            last_err_sig = sig
+            err_streak = 1
+          if err_streak >= cfg.repeat_error_limit:
+            if ledger is not None:
+              ledger.loop_breaks += 1
+            await gsession.log(
+                f"[{phase}] loop-breaker triggered after {err_streak} repeated errors: {fn_name}"
+            )
+            messages[-1]["content"] += (
+                f"\n[LOOP BREAKER] Tool '{fn_name}' failed {err_streak} times consecutively "
+                "with the same error signature. Stop retrying the identical call — pivot strategy "
+                "(inspect inputs/units, switch to `eng_solve`/`cad_inspect`, or write a minimal script in `/tmp`)."
+            )
+            last_err_sig = None
+            err_streak = 0
+
     if left is not None:
       rem_min = max(0, int((gsession.time_left() - stop_at_remaining_sec) // 60))
       messages[-1]["content"] += f"\n[{rem_min} minutes left for this step]"
@@ -895,6 +999,7 @@ async def _run_agent_loop(
 async def solve(session: taskbridge.Session) -> str:
   """Main task entrypoint invoked by ``taskbridge.serve_forever``."""
   cfg = HarnessConfig.from_env()
+  started_at = time.monotonic()
   cache_dir = pathlib.Path(tempfile.mkdtemp(prefix="pe_guard_"))
   gsession = GuardedSession(session, cache_dir)
   ledger = SessionLedger()
@@ -990,6 +1095,7 @@ async def solve(session: taskbridge.Session) -> str:
           is_final=False,
           max_turns=cfg.planner_max_turns,
           read_dedup=planner_dedup,
+          ledger=ledger,
       )
       register = parse_constraint_register(plan_text)
       ledger.dedup_hits += planner_dedup.hits
@@ -998,6 +1104,7 @@ async def solve(session: taskbridge.Session) -> str:
           f"zips={len(register['expected_zip_members'])} "
           f"concrete_constraints={len(register['constraints'])} {plan_text[:800]}"
       )
+      await _emit_heartbeat(gsession, ledger, "planner", started_at)
 
     # Phase 2: Feasibility-First Solve & Optimize (WORKER).
     use_pe_worker = bool(plan_text or cfg.enable_eng_tools or cfg.enable_verifier)
@@ -1040,7 +1147,10 @@ async def solve(session: taskbridge.Session) -> str:
         stop_at_remaining_sec=worker_stop,
         is_final=True,
         read_dedup=worker_dedup,
+        ledger=ledger,
     )
+    ledger.dedup_hits += worker_dedup.hits
+    await _emit_heartbeat(gsession, ledger, "smoke" if trivial else "worker", started_at)
 
     # Phase 3 & Phase 4: Zero-token Preflight-First Short-Circuit + Verifier + Fix loop.
     # Loops max_fix_rounds + 1 so post-fix zero-token preflight always updates ledger
@@ -1073,6 +1183,23 @@ async def solve(session: taskbridge.Session) -> str:
 
         preflight_failed = bool(preflight_report and not preflight_report.get("passed", True))
         findings_parts: list[str] = []
+        # Fix-round regression guard (None-safe per #81 Guardrail #3).
+        if preflight_report is not None:
+          cur_hard = len(ledger.hard_failures)
+          if ledger.best_hard_failure_count is None:
+            ledger.best_hard_failure_count = cur_hard
+          elif cur_hard > ledger.best_hard_failure_count:
+            ledger.regressions_detected += 1
+            prev_best = ledger.best_hard_failure_count
+            await gsession.log(
+                f"[preflight r{round_idx + 1}] REGRESSION DETECTED: hard_failures {prev_best} -> {cur_hard}"
+            )
+            findings_parts.append(
+                f"[REGRESSION WARNING] Hard failures increased from {prev_best} to {cur_hard}; "
+                "revert regressive changes and fix the original defects first."
+            )
+          else:
+            ledger.best_hard_failure_count = min(ledger.best_hard_failure_count, cur_hard)
         if preflight_failed and preflight_text:
           findings_parts.append(preflight_text)
 
@@ -1123,10 +1250,12 @@ async def solve(session: taskbridge.Session) -> str:
               is_final=False,
               max_turns=cfg.verifier_max_turns,
               read_dedup=verifier_dedup,
+              ledger=ledger,
           )
           ledger.verifier_verdict = verdict[:400]
           ledger.dedup_hits += verifier_dedup.hits
           await gsession.log(f"[verifier r{round_idx + 1} {verifier_phase}] {verdict[:1000]}")
+          await _emit_heartbeat(gsession, ledger, verifier_phase, started_at)
           if not _is_verifier_pass(verdict):
             verifier_failed = True
             findings_parts.append(verdict)
@@ -1154,12 +1283,15 @@ async def solve(session: taskbridge.Session) -> str:
             stop_at_remaining_sec=effective_wrap_up,
             is_final=True,
             read_dedup=worker_dedup,
+            ledger=ledger,
         )
         ledger.fix_rounds_run += 1
         if updated:
           summary = updated
+        await _emit_heartbeat(gsession, ledger, f"fix_r{ledger.fix_rounds_run}", started_at)
 
-    ledger.dedup_hits += worker_dedup.hits
+    # Sync final dedup hits cleanly (avoid double-counting worker_dedup).
+    await _emit_heartbeat(gsession, ledger, "done", started_at)
     final_out = (summary or gsession.final_message).strip()
     # Guardrail #4: NEVER append PE ledger footer on trivial smoke/MCP tasks.
     if not trivial and len(final_out) < 120:
