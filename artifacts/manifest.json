@@ -1,0 +1,62 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-28T15:47:50Z",
+  "harness": {
+    "name": "pe-guard",
+    "model_api": "google-cloud/gemini-helium",
+    "tree": "abc9ecd6f6e42c4a9c198b970952a7597360b096741eb531d6ad007e53daa43a",
+    "files": {
+      ".gitattributes": "100644 ab17ab73e2e5680a8b75a92f06e48a791ae76b7e",
+      ".gitignore": "100644 1187840c23885af878f4ec30ad026649d33e136f",
+      "LICENSE": "100644 261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "README.md": "100644 b0e054a0a290a2b8529f53be099e8b889d0ee07c",
+      "context_mgr.py": "100644 1d296fa41ae1b23b8df231fb00aa4f4820458e47",
+      "eng_tools/__init__.py": "100644 f45723a4b457498c0be6107624dd0cca9c86e9a9",
+      "eng_tools/cad_docs.py": "100644 7d4b206d8ef1e36dfb451ddb60fb9291c911c09e",
+      "eng_tools/deliverable_audit.py": "100644 9ce67b9a47ea7eec3cf1f22205b97ce4c2cc37d8",
+      "eng_tools/solvers.py": "100644 034a005ae1617f181437930028111d49a59a859e",
+      "eng_tools/units_dim.py": "100644 f84746a2b0f36b4de187ea761a3d0e67e0d0267a",
+      "harness.py": "100644 0a9df5c0e8ba9c90329fe7652d79be2b331d7cf7",
+      "mcp_bridge.py": "100644 62f68530d75a982348b3c2b9153a5cc4b8aa698a",
+      "model_client.py": "100644 92a0aa6148048bc3286bd10104633852a54e12d4",
+      "prompts.py": "100644 20a9ef11799f43b6f9092e61f6d04ceecf2bbe6a",
+      "requirements.txt": "100644 466cc651be1fb8af1f856f613c2260c7b9002db9",
+      "serve.py": "100644 a1db829fddf1dc1daf85a8eb1698b5cbcca1bd00",
+      "submission.yaml": "100644 3041e050c46d65fac8a2215a1554172ad180286c",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40"
+    },
+    "commit": "26859fd126a0ddb2fc8aaee7cba529b4e705777e",
+    "dirty": false
+  },
+  "tasks": {
+    "mv-conveyance-study": {
+      "run": "pe-guard-20261228-143343",
+      "trial": "mv-conveyance-study__RwirYN3",
+      "ended": "ok",
+      "reward": 0.33227,
+      "tree": "abc9ecd6f6e42c4a9c198b970952a7597360b096741eb531d6ad007e53daa43a",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip": "ff85c0a1f0da3d54835e50b461595e2b4d4b8ef9"
+      },
+      "final_message": "8dd196609473e7dc3cca276362c4191974ecc62f",
+      "deleted": [],
+      "skipped": []
+    },
+    "wind-diaphragm-shear": {
+      "run": "pe-guard-20261228-143343",
+      "trial": "wind-diaphragm-shear__wGwQoAQ",
+      "ended": "ok",
+      "reward": 0.322222,
+      "tree": "abc9ecd6f6e42c4a9c198b970952a7597360b096741eb531d6ad007e53daa43a",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "78657711e7333841420835ce29a06c487d885432"
+      },
+      "final_message": "9c372402d9de3a919ff9b8f7227c4c58c5f0c788",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}
